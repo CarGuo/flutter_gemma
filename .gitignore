@@ -4,6 +4,7 @@ trash_*
 .env
 docs/*
 !docs/LEGACY_API.md
+!docs/KV_CACHE_PLAN.md
 .claude/settings.local.json
 
 # Backup files
