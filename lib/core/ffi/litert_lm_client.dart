@@ -42,7 +42,23 @@ class LiteRtLmFfiClient {
   _ProxyCreateDart? _proxyCreate;
   _ProxyFreeStringDart? _proxyFreeString;
   Pointer<LiteRtLmEngine>? _engine;
-  Pointer<LiteRtLmConversation>? _conversation;
+
+  // KV-cache multi-session support (kv-cache-multisession branch, Step 1):
+  //
+  // Upstream flutter_gemma stored a single Pointer<LiteRtLmConversation>?
+  // _conversation field, which forced every createConversation() to delete
+  // the previous native conversation. This silently dropped the LiteRT-LM
+  // KV cache on every chat switch and made multi-session agents impossible.
+  //
+  // We now keep an unordered set of live ConversationHandle instances, plus
+  // an "active" reference so the legacy single-conversation API surface
+  // (createConversation / sendMessageStreamRaw / closeConversation /
+  //  cancelGeneration / sendMessage / getSessionMetrics) keeps the exact
+  // same observable behaviour. New handle-aware *On(handle, ...) methods
+  // sit alongside them and let callers pin a long-lived conversation per
+  // chat session — see docs/KV_CACHE_PLAN.md.
+  final Set<ConversationHandle> _liveHandles = <ConversationHandle>{};
+  ConversationHandle? _activeHandle;
   bool _isInitialized = false;
   String? _nativeLogPath;
   String? _backend;
@@ -427,7 +443,53 @@ class LiteRtLmFfiClient {
   }
 
   /// Create a new conversation with optional system message and tools.
+  ///
+  /// LEGACY single-conversation API: replaces any previously active
+  /// conversation (the old one is disposed and its KV cache discarded).
+  /// Behaviour is bit-for-bit equivalent to the upstream implementation —
+  /// kept as a thin shell over [createConversationHandle] so existing
+  /// callers do not need to migrate.
+  ///
+  /// For multi-session / KV-cache reuse, prefer [createConversationHandle]
+  /// and the *On(handle, ...) family of methods.
   void createConversation({
+    String? systemMessage,
+    String? toolsJson,
+    double temperature = 0.8,
+    int topK = 40,
+    double? topP,
+    int seed = 1,
+  }) {
+    // Close existing active conversation if any — preserves legacy
+    // single-conversation semantics. Other (non-active) live handles are
+    // intentionally untouched so callers that already migrated to the
+    // handle API are not surprised by a side-effect on a "global"-looking
+    // call.
+    final prev = _activeHandle;
+    if (prev != null && !prev.isDisposed) {
+      _disposeHandleInternal(prev);
+    }
+    _activeHandle = createConversationHandle(
+      systemMessage: systemMessage,
+      toolsJson: toolsJson,
+      temperature: temperature,
+      topK: topK,
+      topP: topP,
+      seed: seed,
+    );
+  }
+
+  /// Create a new conversation and return its [ConversationHandle].
+  ///
+  /// Each handle owns an independent native `LiteRtLmConversation*` and
+  /// therefore an independent KV cache. Multiple handles can coexist on
+  /// the same engine; dispose them individually via [disposeConversation]
+  /// (or [ConversationHandle.dispose]).
+  ///
+  /// This call does NOT mutate the "active" conversation pointer used by
+  /// the legacy single-conversation API surface — pass the returned
+  /// handle to the *On methods explicitly.
+  ConversationHandle createConversationHandle({
     String? systemMessage,
     String? toolsJson,
     double temperature = 0.8,
@@ -437,12 +499,6 @@ class LiteRtLmFfiClient {
   }) {
     _assertInitialized();
     final b = _bindings!;
-
-    // Close existing conversation if any
-    if (_conversation != null && _conversation != nullptr) {
-      b.litert_lm_conversation_delete(_conversation!);
-      _conversation = null;
-    }
 
     // Always build a sessionConfig with the caller's sampler params — even
     // when there's no systemMessage/tools. Otherwise temperature, topK,
@@ -506,16 +562,20 @@ class LiteRtLmFfiClient {
       );
     }
 
-    _conversation = b.litert_lm_conversation_create(_engine!, convConfig);
+    final ptr = b.litert_lm_conversation_create(_engine!, convConfig);
 
     b.litert_lm_conversation_config_delete(convConfig);
 
-    if (_conversation == null || _conversation == nullptr) {
+    if (ptr == nullptr) {
       _dumpNativeLog();
       throw Exception('Failed to create conversation');
     }
 
-    debugPrint('[LiteRtLmFfi] Conversation created');
+    final handle = ConversationHandle._(this, ptr);
+    _liveHandles.add(handle);
+    debugPrint('[LiteRtLmFfi] Conversation created '
+        '(live handles: ${_liveHandles.length})');
+    return handle;
   }
 
   /// Build the JSON message for the Conversation API.
@@ -618,10 +678,30 @@ class LiteRtLmFfiClient {
   }
 
   /// Send a raw JSON message and get streaming response.
+  ///
+  /// LEGACY single-conversation API: routes to the currently active
+  /// conversation (the one most recently created via [createConversation]).
+  /// Throws [StateError] if no active conversation exists.
   Stream<String> sendMessageStreamRaw(String messageJson,
       {String? extraContext}) {
     _assertInitialized();
-    _assertConversation();
+    final h = _activeHandle;
+    if (h == null || h.isDisposed) {
+      throw StateError('No conversation. Call createConversation() first.');
+    }
+    return sendMessageStreamRawOn(h, messageJson, extraContext: extraContext);
+  }
+
+  /// Send a raw JSON message on a specific [ConversationHandle] and get a
+  /// streaming response. KV cache for [handle] is preserved across calls
+  /// — this is the preferred path for multi-session agents.
+  Stream<String> sendMessageStreamRawOn(
+    ConversationHandle handle,
+    String messageJson, {
+    String? extraContext,
+  }) {
+    _assertInitialized();
+    _assertHandle(handle);
     final b = _bindings!;
 
     final controller = StreamController<String>();
@@ -685,7 +765,7 @@ class LiteRtLmFfiClient {
     calloc.free(outProxyFn);
 
     final result = b.litert_lm_conversation_send_message_stream(
-      _conversation!,
+      handle._ptr,
       messagePtr.cast(),
       extraPtr == nullptr ? nullptr : extraPtr.cast(),
       proxyFn.cast(),
@@ -705,9 +785,26 @@ class LiteRtLmFfiClient {
   }
 
   /// Send a text message and get the full response (sync C API, non-blocking Dart).
+  ///
+  /// LEGACY single-conversation API. See [sendMessageOn] for the
+  /// handle-aware variant.
   Future<String> sendMessage(String messageJson, {String? extraContext}) async {
     _assertInitialized();
-    _assertConversation();
+    final h = _activeHandle;
+    if (h == null || h.isDisposed) {
+      throw StateError('No conversation. Call createConversation() first.');
+    }
+    return sendMessageOn(h, messageJson, extraContext: extraContext);
+  }
+
+  /// Send a text message on a specific [ConversationHandle].
+  Future<String> sendMessageOn(
+    ConversationHandle handle,
+    String messageJson, {
+    String? extraContext,
+  }) async {
+    _assertInitialized();
+    _assertHandle(handle);
     final b = _bindings!;
 
     final messagePtr = messageJson.toNativeUtf8();
@@ -716,7 +813,7 @@ class LiteRtLmFfiClient {
 
     try {
       final response = b.litert_lm_conversation_send_message(
-        _conversation!,
+        handle._ptr,
         messagePtr.cast(),
         extraPtr == nullptr ? nullptr : extraPtr.cast(),
       );
@@ -736,30 +833,72 @@ class LiteRtLmFfiClient {
     }
   }
 
-  /// Cancel ongoing generation.
+  /// Cancel ongoing generation on the active conversation.
+  /// LEGACY single-conversation API.
   void cancelGeneration() {
-    if (_conversation != null &&
-        _conversation != nullptr &&
-        _bindings != null) {
-      _bindings!.litert_lm_conversation_cancel_process(_conversation!);
-      debugPrint('[LiteRtLmFfi] Generation cancelled');
+    final h = _activeHandle;
+    if (h != null && !h.isDisposed) {
+      cancelGenerationOn(h);
     }
   }
 
-  /// Close the current conversation.
+  /// Cancel ongoing generation on a specific [ConversationHandle].
+  void cancelGenerationOn(ConversationHandle handle) {
+    if (_bindings == null) return;
+    if (handle.isDisposed) return;
+    _bindings!.litert_lm_conversation_cancel_process(handle._ptr);
+    debugPrint('[LiteRtLmFfi] Generation cancelled (handle=${handle.hashCode})');
+  }
+
+  /// Close the active conversation. LEGACY single-conversation API —
+  /// equivalent to disposing the handle previously returned to the legacy
+  /// flow. Other live handles are NOT touched.
   void closeConversation() {
-    if (_conversation != null &&
-        _conversation != nullptr &&
-        _bindings != null) {
-      _bindings!.litert_lm_conversation_delete(_conversation!);
-      _conversation = null;
-      debugPrint('[LiteRtLmFfi] Conversation closed');
+    final h = _activeHandle;
+    if (h != null && !h.isDisposed) {
+      _disposeHandleInternal(h);
+    }
+    _activeHandle = null;
+  }
+
+  /// Dispose a specific [ConversationHandle]. Safe to call multiple times.
+  /// If [handle] is the current active one, the active reference is cleared.
+  void disposeConversation(ConversationHandle handle) {
+    if (handle.isDisposed) return;
+    _disposeHandleInternal(handle);
+    if (identical(_activeHandle, handle)) {
+      _activeHandle = null;
     }
   }
+
+  /// Internal: actually free the native conversation pointer and remove
+  /// the handle from [_liveHandles]. Does NOT touch [_activeHandle].
+  void _disposeHandleInternal(ConversationHandle handle) {
+    if (handle.isDisposed) return;
+    if (_bindings != null && handle._ptr != nullptr) {
+      _bindings!.litert_lm_conversation_delete(handle._ptr);
+    }
+    handle._markDisposed();
+    _liveHandles.remove(handle);
+    debugPrint('[LiteRtLmFfi] Conversation disposed '
+        '(live handles: ${_liveHandles.length})');
+  }
+
+  /// Number of live (un-disposed) conversation handles owned by this client.
+  /// Exposed mainly for tests / diagnostics.
+  int get liveConversationCount => _liveHandles.length;
 
   /// Shutdown the engine and release all resources.
+  ///
+  /// Disposes every live conversation handle (not just the active one) so
+  /// callers using the multi-session API don't leak native memory.
   void shutdown() {
-    closeConversation();
+    // Snapshot the set because _disposeHandleInternal mutates _liveHandles.
+    final handles = List<ConversationHandle>.from(_liveHandles);
+    for (final h in handles) {
+      _disposeHandleInternal(h);
+    }
+    _activeHandle = null;
 
     if (_engine != null && _engine != nullptr && _bindings != null) {
       _bindings!.litert_lm_engine_delete(_engine!);
@@ -771,17 +910,25 @@ class LiteRtLmFfiClient {
     _backend = null;
   }
 
-  /// Get session metrics from current conversation including token usage.
+  /// Get session metrics from the active conversation including token usage.
   /// Returns empty SessionMetrics if no conversation or benchmark unavailable.
+  /// LEGACY single-conversation API.
   SessionMetrics getSessionMetrics() {
-    if (_conversation == null ||
-        _conversation == nullptr ||
-        _bindings == null) {
+    final h = _activeHandle;
+    if (h == null || h.isDisposed) {
+      return SessionMetrics();
+    }
+    return getSessionMetricsOn(h);
+  }
+
+  /// Get session metrics for a specific [ConversationHandle].
+  SessionMetrics getSessionMetricsOn(ConversationHandle handle) {
+    if (_bindings == null || handle.isDisposed) {
       return SessionMetrics();
     }
 
     final benchmarkInfo =
-        _bindings!.litert_lm_conversation_get_benchmark_info(_conversation!);
+        _bindings!.litert_lm_conversation_get_benchmark_info(handle._ptr);
     if (benchmarkInfo == nullptr) {
       return SessionMetrics();
     }
@@ -850,9 +997,51 @@ class LiteRtLmFfiClient {
     }
   }
 
-  void _assertConversation() {
-    if (_conversation == null || _conversation == nullptr) {
-      throw StateError('No conversation. Call createConversation() first.');
+  /// Verify a [ConversationHandle] still belongs to this client and hasn't
+  /// been disposed. Use this as the canonical guard at the top of every
+  /// handle-aware method.
+  void _assertHandle(ConversationHandle handle) {
+    if (!identical(handle._client, this)) {
+      throw StateError(
+          'ConversationHandle does not belong to this LiteRtLmFfiClient');
     }
+    if (handle.isDisposed) {
+      throw StateError('ConversationHandle has already been disposed');
+    }
+    if (!_liveHandles.contains(handle)) {
+      // Defensive: handle escaped tracking somehow (manual ptr juggling).
+      throw StateError('ConversationHandle is not tracked as live');
+    }
+  }
+}
+
+/// Opaque, owning handle for a native `LiteRtLmConversation*`.
+///
+/// Multiple handles can coexist on the same [LiteRtLmFfiClient] / engine,
+/// each with its own KV cache. Created via
+/// [LiteRtLmFfiClient.createConversationHandle] and released via
+/// [LiteRtLmFfiClient.disposeConversation] or [dispose].
+///
+/// Once disposed the handle becomes inert; any subsequent *On(handle, ...)
+/// call throws [StateError].
+class ConversationHandle {
+  ConversationHandle._(this._client, this._ptr);
+
+  final LiteRtLmFfiClient _client;
+  final Pointer<LiteRtLmConversation> _ptr;
+  bool _disposed = false;
+
+  /// True if this handle has been released and the underlying native
+  /// conversation pointer is no longer valid.
+  bool get isDisposed => _disposed;
+
+  /// Convenience: dispose this handle through its owning client.
+  /// Equivalent to `client.disposeConversation(handle)`.
+  void dispose() {
+    _client.disposeConversation(this);
+  }
+
+  void _markDisposed() {
+    _disposed = true;
   }
 }

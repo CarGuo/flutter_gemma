@@ -65,8 +65,8 @@ LiteRT-LM 这条技术栈分三层，KV cache 能力在不同层暴露程度不�
 
 | Step | 主题 | 主要文件 | 状态 |
 |---|---|---|---|
-| 0 | 建立基线（分支 + 本文档） | `docs/KV_CACHE_PLAN.md` | 进行中 |
-| 1 | 引入 `ConversationHandle`，`LiteRtLmFfiClient` 改成多 handle | `lib/core/ffi/litert_lm_client.dart` | 待办 |
+| 0 | 建立基线（分支 + 本文档） | `docs/KV_CACHE_PLAN.md` | ✅ 完成 |
+| 1 | 引入 `ConversationHandle`，`LiteRtLmFfiClient` 改成多 handle | `lib/core/ffi/litert_lm_client.dart` | ✅ 完成 |
 | 2 | `FfiInferenceModel(Session)` 持有 handle，多 session 并存 | `lib/core/ffi/ffi_inference_model.dart` | 待办 |
 | 3 | 公共接口 `createChat` 增加独立性语义；`InferenceChat` 默认不再隐式重建 | `lib/flutter_gemma_interface.dart`、`lib/core/chat.dart` | 待办 |
 | 4 | 多会话 KV 复用集成测试 | `example/integration_test/multi_chat_kvcache_test.dart` | 待办 |
@@ -102,9 +102,70 @@ LiteRT-LM 这条技术栈分三层，KV cache 能力在不同层暴露程度不�
 - 回归：本步无代码变更，跳过 subagent 回归
 - Open questions：无
 
-### Step 1 — 引入 `ConversationHandle` ⏳ 待办
+### Step 1 — 引入 `ConversationHandle` ✅
 
-（后续填写）
+- 动机：把 `LiteRtLmFfiClient` 的"单例 `Pointer<LiteRtLmConversation>?
+  _conversation`"换成"多 handle 集合 + active handle"，让上层有能力同时
+  持有多个独立 native conversation，每个独立 KV cache。**不改任何公共行为**——
+  旧 5 个方法（`createConversation` / `sendMessageStreamRaw` / `sendMessage` /
+  `cancelGeneration` / `closeConversation` / `getSessionMetrics`）保留为
+  legacy shell，逐字节等价于上游语义。
+
+- 变更清单：
+  - `lib/core/ffi/litert_lm_client.dart`
+    - 删除字段 `Pointer<LiteRtLmConversation>? _conversation;`（旧 L45）
+    - 新增字段 `final Set<ConversationHandle> _liveHandles = {};`
+      和 `ConversationHandle? _activeHandle;`
+    - 新增 API：
+      - `ConversationHandle createConversationHandle({...})` — 真正的工作函数
+      - `Stream<String> sendMessageStreamRawOn(handle, json, {extraContext})`
+      - `Future<String> sendMessageOn(handle, json, {extraContext})`
+      - `void cancelGenerationOn(handle)`
+      - `void disposeConversation(handle)`
+      - `SessionMetrics getSessionMetricsOn(handle)`
+      - `int get liveConversationCount`
+      - `void _disposeHandleInternal(handle)`（私有）
+      - `void _assertHandle(handle)`（私有）
+    - Legacy shells（行为不变）：
+      - `createConversation(...)` → 先 dispose 老 active，再
+        `createConversationHandle(...)`，结果赋给 `_activeHandle`
+      - `sendMessageStreamRaw(...)` / `sendMessage(...)` → 校验 active
+        存在 → 委托 `*On(_activeHandle!, ...)`
+      - `cancelGeneration()` / `closeConversation()` / `getSessionMetrics()`
+        → 同上
+      - `shutdown()` → 释放所有 live handles 后再 delete engine
+    - 删除原 `_assertConversation()`（被 `_assertHandle` 取代）
+  - `lib/core/ffi/litert_lm_client.dart` 文件底部新增顶层类
+    `class ConversationHandle`（library-private 构造、`isDisposed` getter、
+    `dispose()` 便利方法）
+  - 新建 `test/core/ffi/litert_lm_client_handle_test.dart`：8 个纯 Dart
+    单元测试覆盖 legacy shell + `liveConversationCount` + `shutdown` 幂等性
+
+- 验收命令：
+  ```
+  flutter analyze lib/core/ffi/litert_lm_client.dart
+  flutter test --no-pub test/core/ffi/litert_lm_client_handle_test.dart
+  flutter test --no-pub
+  ```
+
+- 验收结果：
+  - `flutter analyze`：基线 401 issues（全 info / 全是 example/* 的
+    `avoid_print` 等历史遗留），改动后 401 issues。**新增 0 issue。**
+  - 新增测试：8/8 通过
+  - 全量测试：基线 316+/3-，改动后 324+/3-。新增 8 个全部通过；3 个
+    pre-existing 失败完全相同，零回归。
+
+- subagent 回归：扫描全 `lib/` 调用方，结论：
+  - 调用方仅 4 处（`flutter_gemma_mobile.dart:389`、
+    `flutter_gemma_desktop.dart:142`、`ffi_inference_model.dart:86/397/406`），
+    全部使用 legacy shell。
+  - 没有任何外部代码直接读 `_conversation` 字段、做 subclass、extension
+    或反射。
+  - `litert_lm_client_stub.dart`（web）构造即抛，不受影响。
+  - 结论：**Step 1 改动对外行为零变化，可以安全合并。**
+
+- Open questions：无（Step 2 才需要 `ffi_inference_model.dart` 真正切到
+  handle API）。
 
 ### Step 2 — `FfiInferenceModel` 多 session 化 ⏳ 待办
 ### Step 3 — 公共接口 + `InferenceChat` 行为切换 ⏳ 待办
