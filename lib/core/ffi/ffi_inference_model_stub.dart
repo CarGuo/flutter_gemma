@@ -49,6 +49,7 @@ class FfiInferenceModel extends InferenceModel {
     String? systemInstruction,
     bool enableThinking = false,
     List<Tool> tools = const [],
+    bool independent = false,
   }) =>
       throw UnsupportedError('web stub — never instantiated');
 

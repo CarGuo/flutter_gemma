@@ -33,6 +33,13 @@ class MobileInferenceModel extends InferenceModel {
     ToolChoice toolChoice = ToolChoice.auto,
     int? maxFunctionBufferLength,
     String? systemInstruction,
+    // Step 3 (kv-cache-multisession): MediaPipe `.task` path has no
+    // explicit KV-cache reuse guarantee — default to legacy close+replay
+    // (`keepNativeContext: false`) here so behaviour is unchanged for
+    // existing callers. The flag is forwarded for parity but ignored on
+    // `independent` (MediaPipe path is single-session by design).
+    bool keepNativeContext = false,
+    bool independent = false,
   }) async {
     chat = InferenceChat(
       sessionCreator: () => createSession(
@@ -59,6 +66,7 @@ class MobileInferenceModel extends InferenceModel {
       fileType: fileType,
       toolChoice: toolChoice,
       systemInstruction: systemInstruction,
+      keepNativeContext: keepNativeContext,
     );
     await chat!.initSession();
     return chat!;
@@ -92,6 +100,11 @@ class MobileInferenceModel extends InferenceModel {
     String? systemInstruction,
     bool enableThinking = false,
     List<Tool> tools = const [], // MediaPipe path: tools handled via chat.dart prompt
+    // Step 3 (kv-cache-multisession): MediaPipe path is single-session by
+    // design (the underlying TaskRunner clobbers prior session state on
+    // create). Accepted for InferenceModel signature parity; behaviour is
+    // unchanged regardless of value.
+    bool independent = false,
   }) async {
     if (_isClosed) {
       throw StateError(

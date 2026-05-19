@@ -677,6 +677,42 @@ class LiteRtLmFfiClient {
     return sendMessageStreamRaw(messageJson, extraContext: extraContext);
   }
 
+  /// Handle-aware variant of [chat] — pins the request to a specific
+  /// [ConversationHandle] so its KV cache is preserved across calls and
+  /// multiple sessions can coexist on the same engine.
+  Stream<String> chatOn(
+    ConversationHandle handle,
+    String text, {
+    List<Uint8List>? imageBytes,
+    Uint8List? audioBytes,
+    bool enableThinking = false,
+  }) {
+    final messageJson = buildMessageJson(
+      text,
+      imagesBytes: imageBytes,
+      audioBytes: audioBytes,
+    );
+    final extraContext = enableThinking ? '{"enable_thinking": true}' : null;
+    return sendMessageStreamRawOn(handle, messageJson,
+            extraContext: extraContext)
+        .map(extractTextFromResponse);
+  }
+
+  /// Handle-aware variant of [chatRaw].
+  Stream<String> chatRawOn(
+    ConversationHandle handle,
+    String text, {
+    List<Uint8List>? imageBytes,
+    Uint8List? audioBytes,
+    bool enableThinking = false,
+  }) {
+    final messageJson =
+        buildMessageJson(text, imagesBytes: imageBytes, audioBytes: audioBytes);
+    final extraContext = enableThinking ? '{"enable_thinking": true}' : null;
+    return sendMessageStreamRawOn(handle, messageJson,
+        extraContext: extraContext);
+  }
+
   /// Send a raw JSON message and get streaming response.
   ///
   /// LEGACY single-conversation API: routes to the currently active

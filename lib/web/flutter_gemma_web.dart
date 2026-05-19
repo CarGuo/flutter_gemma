@@ -407,6 +407,10 @@ class WebInferenceModel extends InferenceModel {
     String? systemInstruction,
     bool enableThinking = false, // Not supported on Web (MediaPipe)
     List<Tool> tools = const [], // Tools wired through chat.dart prompt; SDK tools_json N/A on web
+    // Step 3 (kv-cache-multisession): Web/MediaPipe path is single-session
+    // by design. Accepted for InferenceModel signature parity; behaviour
+    // is unchanged regardless of value.
+    bool independent = false,
   }) async {
     // Thinking mode not supported on Web (MediaPipe has no extraContext/channels API)
     if (enableThinking) {

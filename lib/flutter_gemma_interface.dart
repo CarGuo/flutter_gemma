@@ -132,6 +132,15 @@ abstract class InferenceModel {
   /// [loraPath] — optional path to LoRA model.
   /// [enableVisionModality] — enable vision modality for multimodal models.
   /// [enableAudioModality] — enable audio modality for Gemma 3n E4B models.
+  /// [independent] — opt into multi-session / KV-cache reuse (kv-cache-multisession,
+  ///   Step 3). When `true`, the new session does not invalidate any prior
+  ///   session belonging to the same model — both stay live with isolated
+  ///   native KV caches until each is `close()`d. When `false` (default),
+  ///   legacy single-session semantics are preserved exactly: the previous
+  ///   session's native conversation is disposed before the new one is
+  ///   created. Only the FFI / LiteRT-LM path implements true multi-session;
+  ///   the MediaPipe (`task` files) and Web paths accept the flag but still
+  ///   behave as single-session.
   Future<InferenceModelSession> createSession({
     double temperature = .8,
     int randomSeed = 1,
@@ -144,6 +153,7 @@ abstract class InferenceModel {
     bool enableThinking =
         false, // Enable thinking mode (Gemma 4 via extraContext)
     List<Tool> tools = const [], // Native tool calling (Gemma 4 → SDK tools_json)
+    bool independent = false, // Step 3: opt into multi-session / KV-cache reuse
   });
 
   Future<InferenceChat> createChat({
@@ -162,6 +172,15 @@ abstract class InferenceModel {
     ToolChoice toolChoice = ToolChoice.auto, // Tool calling mode
     int? maxFunctionBufferLength,
     String? systemInstruction,
+    // Step 3 (kv-cache-multisession): when `true` (default) the chat keeps
+    // its native conversation across `_recreateSessionWithReducedChunks()`
+    // calls — the LiteRT-LM KV cache survives a context-window-near-max
+    // event instead of being silently rebuilt with a full history replay.
+    // Set to `false` to restore the legacy "close + replay" behaviour.
+    bool keepNativeContext = true,
+    // Step 3: forward to `createSession(independent: ...)`. Default `false`
+    // keeps the upstream "one chat at a time" semantics for the model.
+    bool independent = false,
   }) async {
     chat = InferenceChat(
       sessionCreator: () => createSession(
@@ -174,6 +193,7 @@ abstract class InferenceModel {
         enableAudioModality: supportAudio ?? false,
         systemInstruction: systemInstruction,
         enableThinking: isThinking,
+        independent: independent,
       ),
       maxTokens: maxTokens,
       tokenBuffer: tokenBuffer,
@@ -188,6 +208,7 @@ abstract class InferenceModel {
       fileType: fileType,
       toolChoice: toolChoice,
       systemInstruction: systemInstruction,
+      keepNativeContext: keepNativeContext,
     );
     await chat!.initSession();
     return chat!;

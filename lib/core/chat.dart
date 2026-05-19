@@ -30,6 +30,17 @@ class InferenceChat {
   late InferenceModelSession session;
   final List<Tool> tools;
 
+  /// Step 3 (kv-cache-multisession): when `true` (default), do NOT close +
+  /// replay the native session when [_currentTokens] approaches
+  /// [maxTokens] - [tokenBuffer]. The LiteRT-LM KV cache is allowed to keep
+  /// growing under native control. The old behaviour (close session +
+  /// replay history) was a Dart-side workaround for a single-conversation
+  /// engine; it both negated the KV cache and re-prefilled every prior
+  /// turn. Set this to `false` to restore that legacy behaviour (e.g. on
+  /// MediaPipe `.task` paths where there is no explicit KV-cache reuse
+  /// guarantee).
+  final bool keepNativeContext;
+
   final List<Message> _fullHistory = [];
   final List<Message> _prefixes = []; // Prefix messages (tools prompt + context message) for replay across sessions
   final List<Message> _modelHistory = [];
@@ -59,6 +70,7 @@ class InferenceChat {
         ToolChoice.auto, // Default to auto for backward compatibility
     String?
         systemInstruction, // kept for API compatibility, forwarded to session via sessionCreator
+    this.keepNativeContext = true, // Step 3: default to keeping native KV cache
   });
 
   List<Message> get fullHistory => List.unmodifiable(_fullHistory);
@@ -551,6 +563,20 @@ class InferenceChat {
       }
     }
 
+    // Step 3 (kv-cache-multisession): keep the native LiteRT-LM
+    // conversation alive across the trim. The C API has no truncate /
+    // restore_state, so dropping Dart-side history without recreating the
+    // session means the native KV cache may now contain context that
+    // _modelHistory no longer reflects — that's acceptable because the
+    // model only sees future user turns through `session.addQueryChunk`,
+    // and the FFI path's KV cache is the authoritative context anyway.
+    // Callers that need strict Dart/native alignment (e.g. MediaPipe
+    // `.task` paths or test harnesses) can opt out via
+    // `keepNativeContext: false` to restore the legacy close+replay path.
+    if (keepNativeContext) {
+      return;
+    }
+
     await session.close();
     session = await sessionCreator!();
 
@@ -564,6 +590,37 @@ class InferenceChat {
       await session.addQueryChunk(message);
     }
   }
+
+  /// Step 4 (kv-cache-multisession): test-only entry point into the
+  /// trim/recreate branch normally taken at the end of
+  /// [generateChatResponseAsync] when `_currentTokens` approaches
+  /// [maxTokens] - [tokenBuffer]. Lets pure-Dart integration tests verify
+  /// the [keepNativeContext] contract without a real native session.
+  ///
+  /// **Do not call this from production code.** The streaming pipeline
+  /// invokes the same private method automatically.
+  @visibleForTesting
+  Future<void> debugTriggerTrim() => _recreateSessionWithReducedChunks();
+
+  /// Step 4 (kv-cache-multisession): test-only setter to seed
+  /// `_currentTokens` so tests can drive the trim threshold without
+  /// running a real generation. **Do not call from production code.**
+  @visibleForTesting
+  void debugSetCurrentTokens(int value) {
+    _currentTokens = value;
+  }
+
+  /// Step 4 (kv-cache-multisession): test-only accessor for the
+  /// "model-visible" history list (the slice we replay on legacy session
+  /// recreate). **Do not call from production code.**
+  @visibleForTesting
+  List<Message> get debugModelHistory => List.unmodifiable(_modelHistory);
+
+  /// Step 4 (kv-cache-multisession): test-only accessor for the prefix
+  /// messages (e.g. tools instruction) replayed on legacy session
+  /// recreate. **Do not call from production code.**
+  @visibleForTesting
+  List<Message> get debugPrefixes => List.unmodifiable(_prefixes);
 
   Future<void> clearHistory({List<Message>? replayHistory}) async {
     _fullHistory.clear();
